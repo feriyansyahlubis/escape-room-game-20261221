@@ -1,0 +1,931 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 100 100'%3E%3Ccircle cx='50' cy='50' r='46' fill='%23caa15a'/%3E%3Ccircle cx='50' cy='50' r='30' fill='%230f3d4a'/%3E%3C/svg%3E">
+<title>The Cartographer's Vault — Escape Room</title>
+<style>
+  * { box-sizing: border-box; margin: 0; padding: 0; }
+  html, body { height: 100%; background: #07181d; overflow: hidden;
+    font-family: Georgia, 'Times New Roman', serif; }
+  #wrap { position: fixed; inset: 0; display: flex; align-items: center; justify-content: center;
+    background: radial-gradient(120% 120% at 50% 30%, #0d2b33 0%, #07181d 70%); }
+  #stage { position: relative; width: min(100vw, calc(100vh * 1.6)); aspect-ratio: 1280 / 800; }
+  canvas { width: 100%; height: 100%; display: block; border-radius: 10px;
+    box-shadow: 0 24px 80px rgba(0,0,0,.65), 0 0 0 3px #b98a3c; cursor: pointer; }
+  .hudbtn { position: absolute; top: 1.6%; padding: .45em .9em; border-radius: 999px;
+    border: 2px solid #e8c476; background: rgba(8,32,38,.88); color: #ffe9b8;
+    font: 700 clamp(11px,1.35vw,17px) Georgia, serif; letter-spacing: .04em; cursor: pointer;
+    transition: transform .16s ease, background .16s ease, box-shadow .16s ease;
+    animation: btnIn .5s cubic-bezier(.2,1.6,.4,1) both; }
+  .hudbtn:hover { transform: translateY(-2px) scale(1.05); background: #14424e;
+    box-shadow: 0 6px 18px rgba(0,0,0,.5); }
+  .hudbtn:active { transform: scale(.95); }
+  #btnHint { right: 28.5%; } #btnHelp { right: 20.5%; }
+  #btnMute { right: 10.5%; } #btnPause { right: 1%; }
+  @keyframes btnIn { from { opacity: 0; transform: translateY(-14px); } to { opacity: 1; } }
+  @keyframes pulseGlow { 0%,100% { box-shadow: 0 0 0 0 rgba(255,209,102,.0); }
+    50% { box-shadow: 0 0 18px 3px rgba(255,209,102,.55); } }
+  .glow { animation: pulseGlow 1.6s ease-in-out infinite; }
+</style>
+</head>
+<body>
+<div id="wrap"><div id="stage">
+  <canvas id="cv" width="1280" height="800" aria-label="The Cartographer's Vault escape room game"></canvas>
+  <button class="hudbtn" id="btnHint" title="Hint (H)">💡 HINT</button>
+  <button class="hudbtn" id="btnHelp" title="How to play (?)">? HELP</button>
+  <button class="hudbtn" id="btnMute" title="Sound on/off (M)">🔊 SOUND</button>
+  <button class="hudbtn" id="btnPause" title="Pause (P)">⏸ PAUSE</button>
+</div></div>
+<script>
+'use strict';
+/* ============================================================
+   THE CARTOGRAPHER'S VAULT — a one-room escape game.
+   Three locks in sequence:
+     I.   Symbol dial safe   (clue: the painting, in plain sight)
+     II.  4-digit keypad     (clue: four numbered books, in plain sight)
+     III. Iron key in the vault door (the key the keypad drawer reveals)
+   Vanilla canvas, offline, keyboard + mouse. Seed via ?seed=N.
+   Screenshot states: #shot=cover|keypad|clue|win (real renders).
+   ============================================================ */
+const cv = document.getElementById('cv'), ctx = cv.getContext('2d');
+const W = 1280, H = 800;
+const params = new URLSearchParams(location.search);
+let seed = (parseInt(params.get('seed') || '1847', 10) >>> 0) || 1847;
+const rnd = () => { seed |= 0; seed = seed + 0x6D2B79F5 | 0;
+  let t = Math.imul(seed ^ seed >>> 15, 1 | seed);
+  t = t + Math.imul(t ^ t >>> 7, 61 | t) ^ t;
+  return ((t ^ t >>> 14) >>> 0) / 4294967296; };
+const STARS = Array.from({length: 90}, () => ({x: rnd(), y: rnd(), r: .8 + rnd() * 1.9, p: rnd() * 6.28}));
+const clamp = (v, a, b) => Math.max(a, Math.min(b, v));
+const lerp = (a, b, t) => a + (b - a) * t;
+const easeOut = t => 1 - Math.pow(1 - t, 3);
+const easeBack = t => { const c = 1.70158; return 1 + (c + 1) * Math.pow(t - 1, 3) + c * Math.pow(t - 1, 2); };
+
+/* ---------------- audio: WebAudio synth SFX ---------------- */
+let AC = null, muted = false;
+function audio() { if (!AC) { try { AC = new (window.AudioContext || window.webkitAudioContext)(); } catch (e) { AC = null; } }
+  if (AC && AC.state === 'suspended') AC.resume(); return AC; }
+function tone(freq, dur, type, vol, slideTo, delay) {
+  if (muted || !audio()) return;
+  const t0 = AC.currentTime + (delay || 0);
+  const o = AC.createOscillator(), g = AC.createGain();
+  o.type = type || 'sine'; o.frequency.setValueAtTime(freq, t0);
+  if (slideTo) o.frequency.exponentialRampToValueAtTime(slideTo, t0 + dur);
+  g.gain.setValueAtTime(0.0001, t0);
+  g.gain.exponentialRampToValueAtTime(vol || 0.16, t0 + 0.012);          // attack envelope
+  g.gain.exponentialRampToValueAtTime(0.0001, t0 + dur);                  // decay envelope
+  o.connect(g).connect(AC.destination); o.start(t0); o.stop(t0 + dur + 0.05);
+}
+const sfx = {
+  click:  () => tone(720, .07, 'triangle', .10, 480),
+  dial:   () => { tone(340, .09, 'square', .06, 260); tone(1180, .05, 'triangle', .05, 900, .02); },
+  key:    d => tone(520 + d * 46, .11, 'sine', .14),
+  good:   () => [523, 659, 784].forEach((f, i) => tone(f, .22, 'triangle', .15, null, i * .09)),
+  bad:    () => { tone(196, .28, 'sawtooth', .10, 130); tone(147, .34, 'sawtooth', .08, 98, .05); },
+  clunk:  () => { tone(92, .32, 'sine', .30, 46); tone(240, .12, 'square', .07, 120, .01); },
+  pickup: () => { tone(880, .14, 'sine', .14, 1320); tone(1760, .2, 'sine', .08, null, .07); },
+  creak:  () => tone(140, .9, 'sawtooth', .05, 320),
+  win:    () => [392, 523, 659, 784, 1046, 1318].forEach((f, i) => tone(f, .5, 'triangle', .16, null, i * .13)),
+};
+
+/* ---------------- game state ---------------- */
+const SYMBOLS = ['MOON', 'STAR', 'SUN', 'WAVE'];
+const DIAL_CODE = [0, 1, 2];            // MOON, STAR, SUN — the painting, left to right
+const KEY_CODE = '1847';                // the four red books, left to right
+let S;
+function freshState() {
+  return {
+    view: 'room',            // room | dial | keypad | clue | note | help
+    dial: [3, 3, 3],         // all WAVE — deliberately wrong
+    safeOpen: false, keypadOn: false, keypadDone: false,
+    keypadEntry: '', keypadFlash: 0, dialFlash: 0,
+    inv: [],                 // 'note' | 'cell' | 'key'
+    doorOpen: 0,             // 0..1 tween
+    won: false, paused: false, started: performance.now(), elapsed: 0,
+    hintsUsed: 0, hintTier: 0, msg: '', msgUntil: 0,
+    focus: 0, hover: null, shake: 0, trauma: 0, hitStop: 0,
+    particles: [], floaters: [], lampFlicker: 0,
+    best: +(localStorage.getItem('vaultBest') || 0),
+  };
+}
+S = freshState();
+const stageOf = () => S.won ? 3 : !S.safeOpen ? 0 : !S.keypadDone ? 1 : 2;
+const score = () => Math.max(0, 10000 - Math.floor(S.elapsed) * 12 - S.hintsUsed * 250);
+function say(text, secs) { S.msg = text; S.msgUntil = performance.now() + (secs || 3.4) * 1000; }
+
+/* ---------------- juice: particles, shake, floaters ---------------- */
+function burst(x, y, n, colors, speed) {
+  for (let i = 0; i < n; i++) {
+    const a = rnd() * Math.PI * 2, v = (0.3 + rnd()) * (speed || 240);
+    S.particles.push({ x, y, vx: Math.cos(a) * v, vy: Math.sin(a) * v - 90,
+      life: 1, decay: .7 + rnd() * .9, r: 2.5 + rnd() * 4.5,
+      color: colors[(rnd() * colors.length) | 0], grav: 340 });
+  }
+}
+function addShake(amount) { S.trauma = clamp(S.trauma + amount, 0, 1); }
+function floater(x, y, text, color) {
+  S.floaters.push({ x, y, text, color: color || '#ffd166', t: 0 });
+}
+function updateJuice(dt) {
+  S.trauma = Math.max(0, S.trauma - dt * 1.7);              // shake decay
+  S.shake = S.trauma * S.trauma * 16;                        // quadratic shake falloff
+  for (const p of S.particles) {
+    p.life -= p.decay * dt; p.vy += p.grav * dt;
+    p.x += p.vx * dt; p.y += p.vy * dt; p.vx *= (1 - 1.6 * dt);
+  }
+  S.particles = S.particles.filter(p => p.life > 0);
+  for (const f of S.floaters) { f.t += dt; f.y -= 44 * dt; }
+  S.floaters = S.floaters.filter(f => f.t < 1.6);
+  if (S.doorOpen > 0 && S.doorOpen < 1) S.doorOpen = clamp(S.doorOpen + dt / 1.8, 0, 1);
+}
+
+/* ---------------- hotspots (room view) ---------------- */
+const SPOTS = [
+  { id: 'painting', x: 96,  y: 128, w: 252, h: 168, label: 'Painting — look closer' },
+  { id: 'books',    x: 96,  y: 330, w: 252, h: 210, label: 'Bookshelf — look closer' },
+  { id: 'desk',     x: 392, y: 470, w: 250, h: 70,  label: 'Desk — search it' },
+  { id: 'safe',     x: 452, y: 548, w: 168, h: 132, label: 'Lock I · Symbol dial safe' },
+  { id: 'door',     x: 700, y: 150, w: 330, h: 520, label: 'The vault door' },
+  { id: 'keypad',   x: 1062, y: 300, w: 128, h: 196, label: 'Lock II · Keypad' },
+  { id: 'drawer',   x: 1046, y: 540, w: 160, h: 96,  label: 'Steel drawer' },
+  { id: 'porthole', x: 430, y: 120, w: 190, h: 190, label: 'Porthole — night sky' },
+];
+const spotAt = (x, y) => SPOTS.find(s => x >= s.x && x <= s.x + s.w && y >= s.y && y <= s.y + s.h) || null;
+
+/* ---------------- actions ---------------- */
+function give(item, x, y, label) {
+  if (!S.inv.includes(item)) { S.inv.push(item); floater(x, y, label, '#ffe9b8'); }
+  sfx.pickup(); burst(x, y, 26, ['#ffd166', '#fff3d6', '#e8a13c'], 200);
+}
+function act(id) {
+  if (S.won || S.paused) return;
+  audio();
+  if (id === 'painting' || id === 'books') { S.view = 'clue'; sfx.click(); return; }
+  if (id === 'porthole') { say('Night sea, far below. The only way out is the vault door.'); sfx.click(); return; }
+  if (id === 'desk') {
+    if (!S.inv.includes('note')) { give('note', 517, 470, '+ STAR NOTE'); say('A star note: “What I painted, I locked. What I shelved, I coded.”'); }
+    else { S.view = 'note'; sfx.click(); }
+    return;
+  }
+  if (id === 'safe') {
+    if (S.safeOpen) { say('The safe is open and empty. The power cell is yours.'); return; }
+    S.view = 'dial'; sfx.click(); return;
+  }
+  if (id === 'keypad') {
+    if (S.keypadDone) { say('The keypad glows green. Lock II is open.'); return; }
+    if (!S.inv.includes('cell')) {
+      say('The keypad is dead — no power. Something must feed it.'); sfx.bad(); addShake(.25); return;
+    }
+    if (!S.keypadOn) { S.keypadOn = true; sfx.good(); say('Power cell seated. The keypad wakes up.'); }
+    S.view = 'keypad'; return;
+  }
+  if (id === 'drawer') {
+    if (!S.keypadDone) { say('A steel drawer, sealed. It answers to the keypad above it.'); sfx.click(); return; }
+    if (!S.inv.includes('key')) { give('key', 1126, 560, '+ IRON KEY'); say('Inside: a heavy iron key. Lock III, meet your match.'); }
+    else say('The drawer is empty now.');
+    return;
+  }
+  if (id === 'door') {
+    if (!S.inv.includes('key')) {
+      const left = 3 - stageOf();
+      say(left === 3 ? 'Three locks guard this door: dial, keypad, and a keyhole.'
+                     : `The keyhole waits. ${left} lock${left > 1 ? 's' : ''} still stand${left > 1 ? '' : 's'}.`);
+      sfx.clunk(); addShake(.3); return;
+    }
+    winGame(); return;
+  }
+}
+function tryDial() {
+  if (S.dial.every((v, i) => v === DIAL_CODE[i])) {
+    S.safeOpen = true; S.view = 'room'; S.dialFlash = 1;
+    sfx.clunk(); sfx.good(); addShake(.45); S.hitStop = .12;
+    give('cell', 536, 590, '+ POWER CELL');
+    say('CLUNK — Lock I opens! Inside the safe: a glowing power cell.');
+    burst(536, 610, 46, ['#ffd166', '#7bf1d3', '#ffffff'], 300);
+  } else {
+    S.dialFlash = -1; sfx.bad(); addShake(.55);
+    say('The dials grind and refuse. The order is wrong — check the painting.');
+  }
+}
+function pressKey(d) {
+  if (S.keypadEntry.length >= 4) return;
+  S.keypadEntry += d; sfx.key(+d);
+  if (S.keypadEntry.length === 4) {
+    if (S.keypadEntry === KEY_CODE) {
+      S.keypadDone = true; S.keypadFlash = 1; S.view = 'room';
+      sfx.good(); sfx.clunk(); addShake(.4); S.hitStop = .12;
+      say('BEEP-BEEP — Lock II opens! The steel drawer below slides out.');
+      burst(1126, 580, 46, ['#7bf1d3', '#ffd166', '#ffffff'], 300);
+      floater(1126, 520, 'DRAWER OPEN!', '#7bf1d3');
+    } else {
+      S.keypadFlash = -1; sfx.bad(); addShake(.5);
+      say('Wrong code. Four red books on the shelf are numbered…');
+      setTimeout(() => { S.keypadEntry = ''; }, 450);
+    }
+  }
+}
+function winGame() {
+  S.won = true; S.doorOpen = 0.0001; S.view = 'room';
+  sfx.creak(); sfx.win(); addShake(.6);
+  const secs = Math.floor(S.elapsed);
+  if (!S.best || secs < S.best) { S.best = secs; localStorage.setItem('vaultBest', String(secs)); }
+  burst(865, 400, 130, ['#ffd166', '#ff8c66', '#7bf1d3', '#ffffff'], 420);
+  say('YOU WIN — the vault door swings wide. Dawn, and freedom!', 8);
+}
+function restart() {
+  const best = S.best; S = freshState(); S.best = best;
+  say('A new night in the vault. How to play: click what glows, solve 3 locks.', 4);
+}
+const HINTS = [
+  ['Look at the painting above the bookshelf. It is not decoration.',
+   'The painting reads left to right: MOON, STAR, SUN. Set the safe dials so.',
+   'Click the safe under the desk, turn its three dials to MOON · STAR · SUN, pull the handle.'],
+  ['The keypad needs power first — the safe held a power cell. Then, a code…',
+   'Four red books on the shelf carry big numbers. Read them left to right.',
+   'The code is 1-8-4-7. Click the keypad and type it (keyboard digits work too).'],
+  ['The keypad opened something below it. Search the steel drawer.',
+   'Take the iron key from the drawer, then use it on the vault door.',
+   'Click the drawer for the IRON KEY, then click the vault door. You are out!'],
+];
+function hint() {
+  if (S.won) return;
+  const tier = Math.min(S.hintTier, 2);
+  say('💡 ' + HINTS[stageOf()][tier], 5.5);
+  S.hintsUsed++; S.hintTier = Math.min(S.hintTier + 1, 2);
+  sfx.click();
+}
+
+/* ---------------- drawing helpers ---------------- */
+function rr(x, y, w, h, r) { ctx.beginPath(); ctx.roundRect(x, y, w, h, r); }
+function txt(s, x, y, size, color, align, weight, font) {
+  ctx.font = `${weight || 700} ${size}px ${font || "Georgia, serif"}`;
+  ctx.textAlign = align || 'center'; ctx.textBaseline = 'middle';
+  ctx.fillStyle = color; ctx.fillText(s, x, y);
+}
+function panel(x, y, w, h, fill, stroke) {
+  rr(x, y, w, h, 16); ctx.fillStyle = fill; ctx.fill();
+  ctx.lineWidth = 3; ctx.strokeStyle = stroke; ctx.stroke();
+}
+function drawSymbol(kind, x, y, r, color) {
+  ctx.save(); ctx.translate(x, y); ctx.fillStyle = color; ctx.strokeStyle = color;
+  if (kind === 'MOON') {
+    ctx.beginPath();
+    ctx.arc(0, 0, r, Math.PI * .42, Math.PI * 1.58, false);
+    ctx.quadraticCurveTo(r * .75, 0, Math.cos(Math.PI * .42) * r, Math.sin(Math.PI * .42) * r);
+    ctx.closePath(); ctx.fill();
+  } else if (kind === 'STAR') {
+    ctx.beginPath();
+    for (let i = 0; i < 10; i++) {
+      const a = -Math.PI / 2 + i * Math.PI / 5, rad = i % 2 ? r * .45 : r;
+      ctx[i ? 'lineTo' : 'moveTo'](Math.cos(a) * rad, Math.sin(a) * rad);
+    }
+    ctx.closePath(); ctx.fill();
+  } else if (kind === 'SUN') {
+    ctx.beginPath(); ctx.arc(0, 0, r * .55, 0, 7); ctx.fill();
+    ctx.lineWidth = r * .16; ctx.lineCap = 'round';
+    for (let i = 0; i < 8; i++) {
+      const a = i * Math.PI / 4;
+      ctx.beginPath();
+      ctx.moveTo(Math.cos(a) * r * .72, Math.sin(a) * r * .72);
+      ctx.lineTo(Math.cos(a) * r, Math.sin(a) * r); ctx.stroke();
+    }
+  } else { // WAVE
+    ctx.lineWidth = r * .2; ctx.lineCap = 'round';
+    for (const dy of [-.35, .3]) {
+      ctx.beginPath();
+      for (let i = 0; i <= 24; i++) {
+        const px = -r + (2 * r * i) / 24, py = dy * r + Math.sin(i / 24 * Math.PI * 2) * r * .22;
+        ctx[i ? 'lineTo' : 'moveTo'](px, py);
+      }
+      ctx.stroke();
+    }
+  }
+  ctx.restore();
+}
+function drawKeyIcon(x, y, s, color) {
+  ctx.save(); ctx.translate(x, y); ctx.strokeStyle = color; ctx.fillStyle = color;
+  ctx.lineWidth = s * .16; ctx.lineCap = 'round';
+  ctx.beginPath(); ctx.arc(-s * .42, 0, s * .34, 0, 7); ctx.stroke();
+  ctx.beginPath(); ctx.moveTo(-s * .1, 0); ctx.lineTo(s * .75, 0); ctx.stroke();
+  ctx.beginPath(); ctx.moveTo(s * .45, 0); ctx.lineTo(s * .45, s * .34); ctx.stroke();
+  ctx.beginPath(); ctx.moveTo(s * .72, 0); ctx.lineTo(s * .72, s * .44); ctx.stroke();
+  ctx.restore();
+}
+
+/* ---------------- the room (single frame) ---------------- */
+function drawRoom(now) {
+  // wall
+  const wall = ctx.createLinearGradient(0, 0, 0, 640);
+  wall.addColorStop(0, '#175263'); wall.addColorStop(.6, '#0f3d4a'); wall.addColorStop(1, '#0b2f3a');
+  ctx.fillStyle = wall; ctx.fillRect(0, 0, W, 640);
+  ctx.strokeStyle = 'rgba(255,233,184,.07)'; ctx.lineWidth = 2;
+  for (let x = 80; x < W; x += 160) { ctx.beginPath(); ctx.moveTo(x, 0); ctx.lineTo(x, 640); ctx.stroke(); }
+  // floor
+  const floor = ctx.createLinearGradient(0, 640, 0, H);
+  floor.addColorStop(0, '#5b3a22'); floor.addColorStop(1, '#33200f');
+  ctx.fillStyle = floor; ctx.fillRect(0, 640, W, H - 640);
+  ctx.strokeStyle = 'rgba(0,0,0,.35)';
+  for (let i = -6; i < 14; i++) { ctx.beginPath(); ctx.moveTo(640 + i * 60, 640); ctx.lineTo(640 + i * 150, H); ctx.stroke(); }
+  // rug
+  ctx.fillStyle = '#a63d40'; rr(430, 672, 560, 86, 40); ctx.fill();
+  ctx.strokeStyle = '#ffd166'; ctx.lineWidth = 4; rr(452, 686, 516, 58, 30); ctx.stroke();
+  drawSymbol('STAR', 710, 715, 20, '#ffd166');
+
+  drawPainting(96, 128, 252, 168);
+  drawBookshelf(96, 330, 252, 210);
+  drawPorthole(525, 215, 92, now);
+  drawDesk(now);
+  drawSafe(452, 548, 168, 132);
+  drawVaultDoor(now);
+  drawKeypadUnit(1062, 300, 128, 196);
+  drawDrawer(1046, 540, 160, 96);
+  // telescope silhouette
+  ctx.save(); ctx.translate(368, 640); ctx.rotate(-.5);
+  ctx.fillStyle = '#caa15a'; rr(-14, -150, 28, 150, 10); ctx.fill();
+  ctx.fillStyle = '#8a6428'; rr(-18, -168, 36, 26, 8); ctx.fill(); ctx.restore();
+  ctx.strokeStyle = '#6e4f1e'; ctx.lineWidth = 9; ctx.lineCap = 'round';
+  for (const dx of [-42, 0, 42]) { ctx.beginPath(); ctx.moveTo(392, 560); ctx.lineTo(392 + dx, 668); ctx.stroke(); }
+  // hanging lamp glow
+  S.lampFlicker = .92 + Math.sin(now / 90) * .03 + Math.sin(now / 37) * .02;
+  const glow = ctx.createRadialGradient(640, 60, 10, 640, 60, 520);
+  glow.addColorStop(0, `rgba(255,214,140,${.34 * S.lampFlicker})`); glow.addColorStop(1, 'rgba(255,214,140,0)');
+  ctx.fillStyle = glow; ctx.fillRect(0, 0, W, 640);
+  ctx.strokeStyle = '#2a1c0c'; ctx.lineWidth = 5;
+  ctx.beginPath(); ctx.moveTo(640, 0); ctx.lineTo(640, 44); ctx.stroke();
+  ctx.fillStyle = '#e8a13c'; ctx.beginPath();
+  ctx.moveTo(592, 84); ctx.lineTo(688, 84); ctx.lineTo(656, 40); ctx.lineTo(624, 40); ctx.closePath(); ctx.fill();
+  ctx.fillStyle = '#fff3d6'; ctx.beginPath(); ctx.arc(640, 88, 13, 0, 7); ctx.fill();
+}
+function drawPainting(x, y, w, h) {
+  ctx.fillStyle = '#7a5220'; rr(x - 10, y - 10, w + 20, h + 20, 8); ctx.fill();
+  ctx.fillStyle = '#e8c476'; rr(x - 4, y - 4, w + 8, h + 8, 6); ctx.fill();
+  const sky = ctx.createLinearGradient(0, y, 0, y + h);
+  sky.addColorStop(0, '#12294d'); sky.addColorStop(1, '#2b5d8a');
+  ctx.fillStyle = sky; ctx.fillRect(x, y, w, h);
+  for (const s of STARS.slice(0, 34)) {
+    ctx.fillStyle = 'rgba(255,255,255,.85)';
+    ctx.beginPath(); ctx.arc(x + s.x * w, y + s.y * h * .8, s.r * .8, 0, 7); ctx.fill();
+  }
+  // THE CLUE, in plain sight: MOON -> STAR -> SUN, big and gold
+  drawSymbol('MOON', x + 48, y + 74, 30, '#ffe9b8');
+  drawSymbol('STAR', x + 126, y + 64, 32, '#ffd166');
+  drawSymbol('SUN', x + 204, y + 74, 30, '#ff9e57');
+  ctx.strokeStyle = 'rgba(255,233,184,.75)'; ctx.lineWidth = 3; ctx.setLineDash([6, 6]);
+  ctx.beginPath(); ctx.moveTo(x + 84, y + 74); ctx.lineTo(x + 90, y + 70);
+  ctx.moveTo(x + 162, y + 68); ctx.lineTo(x + 168, y + 72); ctx.stroke(); ctx.setLineDash([]);
+  ctx.fillStyle = '#0d2b3d'; ctx.beginPath();
+  ctx.moveTo(x, y + h); ctx.quadraticCurveTo(x + w * .35, y + h - 44, x + w * .62, y + h - 18);
+  ctx.quadraticCurveTo(x + w * .85, y + h - 34, x + w, y + h - 12); ctx.lineTo(x + w, y + h); ctx.closePath(); ctx.fill();
+  txt('THE PAINTING', x + w / 2, y + h + 17, 14, '#cfe8ef', 'center', 700);
+}
+function drawBooks(x, y, w, rowH, big) {
+  const cols = ['#2e7d6b', '#b5542d', '#31588f', '#7d4a8f', '#a63d40', '#c99a2e', '#3f7d4e', '#8f3155'];
+  const redAt = [2, 5, 8, 11], digits = ['1', '8', '4', '7'];
+  const bw = w / 13;
+  for (let i = 0; i < 13; i++) {
+    const isRed = redAt.includes(i);
+    ctx.fillStyle = isRed ? '#c0392b' : cols[i % cols.length];
+    const bh = rowH * (0.86 + ((i * 37) % 10) / 70);
+    rr(x + i * bw + 1.5, y + rowH - bh, bw - 3, bh, 3); ctx.fill();
+    ctx.fillStyle = 'rgba(255,255,255,.22)'; ctx.fillRect(x + i * bw + 3.5, y + rowH - bh + 6, bw - 7, 4);
+    if (isRed) txt(digits[redAt.indexOf(i)], x + i * bw + bw / 2, y + rowH - bh / 2 + 4,
+      big ? 44 : 30, '#ffe9b8', 'center', 900);
+  }
+}
+function drawBookshelf(x, y, w, h) {
+  ctx.fillStyle = '#4a2f18'; rr(x - 8, y - 8, w + 16, h + 16, 8); ctx.fill();
+  ctx.fillStyle = '#2c1a0b'; ctx.fillRect(x, y, w, h);
+  drawBooks(x + 6, y + 8, w - 12, 88, false);          // top shelf: THE numbered red books
+  ctx.fillStyle = '#6e4a26'; ctx.fillRect(x, y + 100, w, 10);
+  const cols = ['#31588f', '#2e7d6b', '#c99a2e', '#7d4a8f', '#3f7d4e', '#b5542d'];
+  for (let i = 0; i < 9; i++) {
+    ctx.fillStyle = cols[i % cols.length];
+    const bw = (w - 40) / 9, bh = 78 - (i % 3) * 7;
+    rr(x + 8 + i * bw, y + 196 - bh, bw - 4, bh, 3); ctx.fill();
+  }
+  ctx.fillStyle = '#caa15a'; ctx.beginPath(); ctx.arc(x + w - 26, y + 160, 20, 0, 7); ctx.fill();
+  drawSymbol('STAR', x + w - 26, y + 160, 11, '#5b3a10');
+  txt('THE BOOKSHELF', x + w / 2, y + h + 26, 15, '#cfe8ef', 'center', 700);
+}
+function drawPorthole(cx, cy, r, now) {
+  ctx.fillStyle = '#8a6428'; ctx.beginPath(); ctx.arc(cx, cy, r + 14, 0, 7); ctx.fill();
+  ctx.fillStyle = '#caa15a'; ctx.beginPath(); ctx.arc(cx, cy, r + 7, 0, 7); ctx.fill();
+  const sky = ctx.createLinearGradient(0, cy - r, 0, cy + r);
+  sky.addColorStop(0, '#0a1e3d'); sky.addColorStop(1, '#1d4e6e');
+  ctx.save(); ctx.beginPath(); ctx.arc(cx, cy, r, 0, 7); ctx.clip();
+  ctx.fillStyle = sky; ctx.fillRect(cx - r, cy - r, r * 2, r * 2);
+  for (const s of STARS) {
+    ctx.globalAlpha = .45 + .55 * Math.abs(Math.sin(now / 700 + s.p));
+    ctx.fillStyle = '#fff'; ctx.beginPath();
+    ctx.arc(cx - r + s.x * r * 2, cy - r + s.y * r * 1.5, s.r, 0, 7); ctx.fill();
+  }
+  ctx.globalAlpha = 1;
+  drawSymbol('MOON', cx + 38, cy - 34, 30, '#fff3d6');
+  ctx.fillStyle = '#123a52';
+  ctx.beginPath(); ctx.moveTo(cx - r, cy + r);
+  for (let i = 0; i <= 20; i++) ctx.lineTo(cx - r + (2 * r * i) / 20,
+    cy + r * .55 + Math.sin(i / 3.1 + now / 900) * 7);
+  ctx.lineTo(cx + r, cy + r); ctx.closePath(); ctx.fill();
+  ctx.restore();
+  ctx.fillStyle = '#5b3a10';
+  for (let i = 0; i < 8; i++) {
+    const a = i * Math.PI / 4;
+    ctx.beginPath(); ctx.arc(cx + Math.cos(a) * (r + 10), cy + Math.sin(a) * (r + 10), 5, 0, 7); ctx.fill();
+  }
+}
+function drawDesk(now) {
+  ctx.fillStyle = '#6e4a26'; rr(392, 492, 250, 26, 6); ctx.fill();
+  ctx.fillStyle = '#4a2f18'; ctx.fillRect(404, 518, 20, 150); ctx.fillRect(610, 518, 20, 150);
+  // star chart on the desk
+  ctx.save(); ctx.translate(478, 486); ctx.rotate(-.06);
+  ctx.fillStyle = '#f3e5c3'; rr(-62, -14, 124, 30, 4); ctx.fill();
+  ctx.strokeStyle = '#8a6428'; ctx.lineWidth = 2; rr(-62, -14, 124, 30, 4); ctx.stroke();
+  drawSymbol('STAR', -34, 1, 9, '#b5542d'); drawSymbol('MOON', 0, 1, 9, '#31588f');
+  drawSymbol('SUN', 34, 1, 9, '#c0392b'); ctx.restore();
+  // candle
+  const fl = 1 + Math.sin(now / 80) * .14;
+  ctx.fillStyle = '#f7ead0'; rr(588, 448, 20, 46, 5); ctx.fill();
+  ctx.fillStyle = '#ff9e57'; ctx.beginPath();
+  ctx.ellipse(598, 438, 8, 15 * fl, 0, 0, 7); ctx.fill();
+  ctx.fillStyle = '#ffe9b8'; ctx.beginPath(); ctx.ellipse(598, 442, 4, 8 * fl, 0, 0, 7); ctx.fill();
+  const cg = ctx.createRadialGradient(598, 440, 4, 598, 440, 130);
+  cg.addColorStop(0, 'rgba(255,180,90,.4)'); cg.addColorStop(1, 'rgba(255,180,90,0)');
+  ctx.fillStyle = cg; ctx.fillRect(468, 310, 260, 260);
+  txt('THE DESK', 517, 536, 15, '#cfe8ef', 'center', 700);
+}
+function drawSafe(x, y, w, h) {
+  ctx.fillStyle = '#22303a'; rr(x, y, w, h, 14); ctx.fill();
+  ctx.strokeStyle = S.safeOpen ? '#7bf1d3' : '#e8c476'; ctx.lineWidth = 4; rr(x, y, w, h, 14); ctx.stroke();
+  ctx.fillStyle = '#31424e'; rr(x + 14, y + 14, w - 28, h - 28, 10); ctx.fill();
+  if (S.safeOpen) {
+    ctx.fillStyle = '#0a1a20'; rr(x + 26, y + 26, w - 52, h - 52, 8); ctx.fill();
+    txt('OPEN', x + w / 2, y + h / 2, 30, '#7bf1d3', 'center', 900);
+  } else {
+    for (let i = 0; i < 3; i++) {
+      const cx = x + 38 + i * 46, cy = y + 56;
+      ctx.fillStyle = '#e8c476'; ctx.beginPath(); ctx.arc(cx, cy, 21, 0, 7); ctx.fill();
+      ctx.fillStyle = '#22303a'; ctx.beginPath(); ctx.arc(cx, cy, 17, 0, 7); ctx.fill();
+      drawSymbol(SYMBOLS[S.dial[i]], cx, cy, 11, '#ffd166');
+    }
+    txt('LOCK I · DIAL', x + w / 2, y + h - 24, 16, '#ffe9b8', 'center', 900);
+  }
+}
+function drawVaultDoor(now) {
+  const cx = 865, cy = 410, r = 205;
+  // stone arch
+  ctx.fillStyle = '#3d5a66'; rr(cx - r - 46, cy - r - 66, (r + 46) * 2, r * 2 + 96, 30); ctx.fill();
+  ctx.fillStyle = '#2c454f'; rr(cx - r - 30, cy - r - 50, (r + 30) * 2, r * 2 + 66, 24); ctx.fill();
+  // dawn beyond the door (revealed as it opens)
+  const open = easeOut(clamp(S.doorOpen, 0, 1));
+  ctx.save(); ctx.beginPath(); ctx.arc(cx, cy, r, 0, 7); ctx.clip();
+  const dawn = ctx.createLinearGradient(0, cy - r, 0, cy + r);
+  dawn.addColorStop(0, '#ffd166'); dawn.addColorStop(.55, '#ff9e57'); dawn.addColorStop(1, '#ff7b6b');
+  ctx.fillStyle = dawn; ctx.fillRect(cx - r, cy - r, r * 2, r * 2);
+  ctx.fillStyle = '#fff7dd'; ctx.beginPath(); ctx.arc(cx, cy + 40, 62, 0, 7); ctx.fill();
+  ctx.fillStyle = '#7a3b2e';
+  ctx.beginPath(); ctx.moveTo(cx - r, cy + r); ctx.quadraticCurveTo(cx - 60, cy + 96, cx + 40, cy + 150);
+  ctx.quadraticCurveTo(cx + 130, cy + 110, cx + r, cy + 160); ctx.lineTo(cx + r, cy + r); ctx.closePath(); ctx.fill();
+  ctx.restore();
+  // the great round door, swinging left as it opens
+  ctx.save();
+  ctx.translate(cx - r, cy); ctx.scale(1 - open * .92, 1); ctx.translate(-(cx - r), -cy);
+  const brass = ctx.createRadialGradient(cx - 70, cy - 90, 40, cx, cy, r + 30);
+  brass.addColorStop(0, '#f0cd82'); brass.addColorStop(.55, '#caa15a'); brass.addColorStop(1, '#8a6428');
+  ctx.fillStyle = brass; ctx.beginPath(); ctx.arc(cx, cy, r, 0, 7); ctx.fill();
+  ctx.lineWidth = 7; ctx.strokeStyle = '#5b3a10'; ctx.stroke();
+  ctx.lineWidth = 3; ctx.strokeStyle = 'rgba(91,58,16,.65)';
+  for (const rr2 of [r - 26, r - 74]) { ctx.beginPath(); ctx.arc(cx, cy, rr2, 0, 7); ctx.stroke(); }
+  ctx.fillStyle = '#5b3a10';
+  for (let i = 0; i < 12; i++) {
+    const a = i * Math.PI / 6;
+    ctx.beginPath(); ctx.arc(cx + Math.cos(a) * (r - 13), cy + Math.sin(a) * (r - 13), 8, 0, 7); ctx.fill();
+  }
+  // wheel
+  const spin = open * 5.2 + (S.won ? 0 : Math.sin(now / 2400) * .02);
+  ctx.save(); ctx.translate(cx, cy); ctx.rotate(spin);
+  ctx.strokeStyle = '#4a2f0c'; ctx.lineWidth = 17;
+  ctx.beginPath(); ctx.arc(0, 0, 86, 0, 7); ctx.stroke();
+  ctx.lineWidth = 13; ctx.lineCap = 'round';
+  for (let i = 0; i < 4; i++) {
+    const a = i * Math.PI / 2 + .4;
+    ctx.beginPath(); ctx.moveTo(0, 0); ctx.lineTo(Math.cos(a) * 86, Math.sin(a) * 86); ctx.stroke();
+    ctx.fillStyle = '#e8c476'; ctx.beginPath();
+    ctx.arc(Math.cos(a) * 86, Math.sin(a) * 86, 13, 0, 7); ctx.fill();
+  }
+  ctx.fillStyle = '#8a6428'; ctx.beginPath(); ctx.arc(0, 0, 30, 0, 7); ctx.fill();
+  drawSymbol('STAR', 0, 0, 17, '#ffe9b8');
+  ctx.restore();
+  // keyhole (Lock III)
+  ctx.fillStyle = '#2c1a05'; ctx.beginPath(); ctx.arc(cx, cy + 138, 17, 0, 7); ctx.fill();
+  ctx.beginPath(); ctx.moveTo(cx - 9, cy + 146); ctx.lineTo(cx + 9, cy + 146);
+  ctx.lineTo(cx + 13, cy + 182); ctx.lineTo(cx - 13, cy + 182); ctx.closePath(); ctx.fill();
+  ctx.strokeStyle = S.inv.includes('key') ? '#7bf1d3' : '#ffe9b8'; ctx.lineWidth = 3.5;
+  ctx.beginPath(); ctx.arc(cx, cy + 138, 24, 0, 7); ctx.stroke();
+  ctx.restore();
+  txt('THE VAULT DOOR', cx, cy - r - 84, 19, '#ffe9b8', 'center', 900);
+  // three lock lamps above the door
+  const lamps = [S.safeOpen, S.keypadDone, S.won];
+  const names = ['I DIAL', 'II CODE', 'III KEY'];
+  lamps.forEach((on, i) => {
+    const lx = cx - 118 + i * 118, ly = cy - r - 34;
+    ctx.fillStyle = on ? '#7bf1d3' : '#31424e';
+    ctx.beginPath(); ctx.arc(lx, ly, 15, 0, 7); ctx.fill();
+    ctx.lineWidth = 3; ctx.strokeStyle = on ? '#d8fff2' : '#e8c476'; ctx.stroke();
+    if (on) txt('✓', lx, ly + 1, 17, '#08352b', 'center', 900);
+    txt(names[i], lx, ly + 30, 13.5, on ? '#7bf1d3' : '#cfe8ef', 'center', 900);
+  });
+}
+function drawKeypadUnit(x, y, w, h) {
+  ctx.fillStyle = '#22303a'; rr(x, y, w, h, 14); ctx.fill();
+  ctx.strokeStyle = S.keypadDone ? '#7bf1d3' : '#e8c476'; ctx.lineWidth = 4; rr(x, y, w, h, 14); ctx.stroke();
+  ctx.fillStyle = S.keypadOn || S.keypadDone ? '#0d3b2e' : '#10181d';
+  rr(x + 14, y + 14, w - 28, 42, 8); ctx.fill();
+  txt(S.keypadDone ? 'OPEN' : S.keypadOn ? '• • • •' : 'NO POWER',
+    x + w / 2, y + 36, S.keypadOn || S.keypadDone ? 24 : 17,
+    S.keypadDone ? '#7bf1d3' : S.keypadOn ? '#aef2d8' : '#ff8c66', 'center', 900);
+  for (let r2 = 0; r2 < 3; r2++) for (let c = 0; c < 3; c++) {
+    const bx = x + 18 + c * 34, by = y + 70 + r2 * 34;
+    ctx.fillStyle = S.keypadOn ? '#e8c476' : '#4a5a64'; rr(bx, by, 28, 28, 7); ctx.fill();
+    txt(String(r2 * 3 + c + 1), bx + 14, by + 15, 17, '#22303a', 'center', 900);
+  }
+  txt('LOCK II', x + w / 2, y + h - 16, 16, '#ffe9b8', 'center', 900);
+}
+function drawDrawer(x, y, w, h) {
+  ctx.fillStyle = '#31424e'; rr(x, y, w, h, 12); ctx.fill();
+  ctx.strokeStyle = S.keypadDone ? '#7bf1d3' : '#7d99a8'; ctx.lineWidth = 3.5; rr(x, y, w, h, 12); ctx.stroke();
+  if (S.keypadDone) {
+    ctx.fillStyle = '#0a1a20'; rr(x + 12, y + 12, w - 24, h - 40, 8); ctx.fill();
+    if (!S.inv.includes('key')) drawKeyIcon(x + w / 2, y + 40, 44, '#ffd166');
+    else txt('EMPTY', x + w / 2, y + 40, 17, '#7d99a8', 'center', 900);
+  } else {
+    ctx.fillStyle = '#22303a'; rr(x + 16, y + 34, w - 32, 14, 7); ctx.fill();
+  }
+  txt('STEEL DRAWER', x + w / 2, y + h - 16, 14.5, '#cfe8ef', 'center', 900);
+}
+
+/* ---------------- HUD: title, timer, score, inventory ---------------- */
+function drawHUD(now) {
+  // title banner (big — must read at thumbnail size)
+  ctx.save();
+  ctx.shadowColor = 'rgba(0,0,0,.6)'; ctx.shadowBlur = 10; ctx.shadowOffsetY = 3;
+  txt("THE CARTOGRAPHER'S", 36, 44, 37, '#ffe9b8', 'left', 900);
+  txt('VAULT', 36, 88, 46, '#ffd166', 'left', 900);
+  ctx.restore();
+  txt('ESCAPE ROOM · 3 LOCKS', 38, 122, 16, '#aef2d8', 'left', 900);
+  // timer + score + stage
+  const mm = String(Math.floor(S.elapsed / 60)).padStart(2, '0');
+  const ss = String(Math.floor(S.elapsed % 60)).padStart(2, '0');
+  panel(952, 58, 300, 52, 'rgba(8,32,38,.9)', '#e8c476');
+  txt(`⏱ ${mm}:${ss}`, 1022, 85, 26, '#ffffff', 'center', 900);
+  txt(`SCORE ${score()}`, 1152, 85, 21, '#ffd166', 'center', 900);
+  txt(S.won ? 'ESCAPED!' : `LOCK ${['I · DIAL', 'II · KEYPAD', 'III · KEY'][stageOf()]}`,
+    1102, 134, 17, '#aef2d8', 'center', 900);
+  if (S.best) txt(`BEST ${Math.floor(S.best / 60)}:${String(S.best % 60).padStart(2, '0')}`,
+    1102, 158, 14, '#cfe8ef', 'center', 700);
+  // objective ribbon
+  const obj = S.won ? 'You escaped the vault!'
+    : ['Objective: open the symbol-dial safe (Lock I)',
+       'Objective: power the keypad and enter the code (Lock II)',
+       'Objective: take the iron key and open the door (Lock III)'][stageOf()];
+  panel(416, 754, 848, 38, 'rgba(8,32,38,.92)', '#7bf1d3');
+  txt(obj, 840, 774, 19, '#ffffff', 'center', 700);
+  // inventory bar — always visible
+  panel(24, 668, 372, 108, 'rgba(8,32,38,.94)', '#e8c476');
+  txt('INVENTORY', 44, 692, 17, '#ffd166', 'left', 900);
+  const items = [
+    { id: 'note', name: 'STAR NOTE', draw: (x, y) => {
+        ctx.fillStyle = '#f3e5c3'; rr(x - 22, y - 26, 44, 52, 5); ctx.fill();
+        drawSymbol('STAR', x, y - 6, 12, '#b5542d');
+        ctx.strokeStyle = '#8a6428'; ctx.lineWidth = 2.5;
+        for (const dy of [12, 21]) { ctx.beginPath(); ctx.moveTo(x - 14, y + dy); ctx.lineTo(x + 14, y + dy); ctx.stroke(); } } },
+    { id: 'cell', name: 'POWER CELL', draw: (x, y) => {
+        ctx.fillStyle = '#0d3b2e'; rr(x - 17, y - 28, 34, 56, 9); ctx.fill();
+        ctx.strokeStyle = '#7bf1d3'; ctx.lineWidth = 3; rr(x - 17, y - 28, 34, 56, 9); ctx.stroke();
+        ctx.fillStyle = '#7bf1d3'; rr(x - 8, y - 36, 16, 9, 3); ctx.fill();
+        txt('⚡', x, y + 2, 30, '#aef2d8', 'center', 900); } },
+    { id: 'key', name: 'IRON KEY', draw: (x, y) => drawKeyIcon(x, y, 52, '#ffd166') },
+  ];
+  items.forEach((it, i) => {
+    const x = 86 + i * 122, y = 736, has = S.inv.includes(it.id);
+    ctx.fillStyle = has ? 'rgba(255,209,102,.16)' : 'rgba(255,255,255,.05)';
+    rr(x - 52, y - 34, 104, 66, 12); ctx.fill();
+    ctx.strokeStyle = has ? '#ffd166' : 'rgba(255,255,255,.22)'; ctx.lineWidth = 2.5;
+    rr(x - 52, y - 34, 104, 66, 12); ctx.stroke();
+    ctx.save(); ctx.globalAlpha = has ? 1 : .28; it.draw(x, y - 10); ctx.restore();
+    txt(has ? it.name : "· · ·", x, y + 25, 13.5, has ? '#ffe9b8' : '#7d99a8', 'center', 900);
+  });
+  // message toast
+  if (S.msg && now < S.msgUntil) {
+    const a = clamp((S.msgUntil - now) / 400, 0, 1);
+    ctx.save(); ctx.globalAlpha = a;
+    panel(240, 636, 800, 52, 'rgba(10,40,48,.96)', '#ffd166');
+    txt(S.msg, 640, 663, S.msg.length > 62 ? 19 : 22, '#ffffff', 'center', 700);
+    ctx.restore();
+  }
+  // hover / keyboard-focus label
+  const spot = S.view === 'room' ? (S.hover || SPOTS[S.focus]) : null;
+  if (spot && !S.won) {
+    ctx.strokeStyle = '#ffd166'; ctx.lineWidth = 4; ctx.setLineDash([12, 8]);
+    ctx.lineDashOffset = -now / 40;
+    rr(spot.x - 6, spot.y - 6, spot.w + 12, spot.h + 12, 16); ctx.stroke(); ctx.setLineDash([]);
+    const label = spot.label;
+    ctx.font = '700 19px Georgia, serif';
+    const tw = ctx.measureText(label).width + 36;
+    const lx = clamp(spot.x + spot.w / 2 - tw / 2, 12, W - tw - 12);
+    const ly = spot.y > 200 ? spot.y - 52 : spot.y + spot.h + 14;
+    panel(lx, ly, tw, 40, 'rgba(8,32,38,.96)', '#ffd166');
+    txt(label, lx + tw / 2, ly + 21, 19, '#ffe9b8', 'center', 700);
+  }
+}
+
+/* ---------------- close-up views ---------------- */
+function dimRoom(now) {
+  drawRoom(now);
+  ctx.fillStyle = 'rgba(4,18,24,.72)'; ctx.fillRect(0, 0, W, H);
+}
+function closeBtn(x, y) {
+  ctx.fillStyle = '#a63d40'; ctx.beginPath(); ctx.arc(x, y, 26, 0, 7); ctx.fill();
+  ctx.lineWidth = 3; ctx.strokeStyle = '#ffe9b8'; ctx.stroke();
+  txt('✕', x, y + 1, 26, '#ffffff', 'center', 900);
+}
+function drawDialView(now) {
+  dimRoom(now);
+  panel(290, 120, 700, 540, '#22303a', '#e8c476');
+  txt('LOCK I · THE SYMBOL DIAL SAFE', 640, 178, 34, '#ffe9b8', 'center', 900);
+  txt('Turn each dial. The painting remembers the order.', 640, 220, 21, '#cfe8ef', 'center', 700);
+  for (let i = 0; i < 3; i++) {
+    const cx = 450 + i * 190, cy = 390;
+    const flash = S.dialFlash;
+    ctx.fillStyle = flash > 0 ? '#7bf1d3' : flash < 0 ? '#ff8c66' : '#e8c476';
+    ctx.beginPath(); ctx.arc(cx, cy, 84, 0, 7); ctx.fill();
+    ctx.fillStyle = '#31424e'; ctx.beginPath(); ctx.arc(cx, cy, 72, 0, 7); ctx.fill();
+    drawSymbol(SYMBOLS[S.dial[i]], cx, cy - 8, 42, '#ffd166');
+    txt(SYMBOLS[S.dial[i]], cx, cy + 48, 21, '#ffe9b8', 'center', 900);
+    txt('▲', cx, cy - 116, 30, '#7bf1d3', 'center', 900);
+    txt('▼', cx, cy + 116, 30, '#7bf1d3', 'center', 900);
+    txt(`DIAL ${i + 1}`, cx, cy + 152, 16, '#cfe8ef', 'center', 900);
+  }
+  panel(490, 580, 300, 58, '#a63d40', '#ffe9b8');
+  txt('PULL THE HANDLE', 640, 610, 25, '#ffffff', 'center', 900);
+  txt('Click a dial or press 1 · 2 · 3 — Esc to step back', 640, 700, 18, '#cfe8ef', 'center', 700);
+  closeBtn(952, 158);
+}
+function drawKeypadView(now) {
+  dimRoom(now);
+  panel(390, 90, 500, 620, '#22303a', '#e8c476');
+  txt('LOCK II · THE KEYPAD', 640, 142, 34, '#ffe9b8', 'center', 900);
+  const flash = S.keypadFlash;
+  ctx.fillStyle = flash > 0 ? '#0d5c43' : flash < 0 ? '#6e2418' : '#0d3b2e';
+  rr(470, 178, 340, 76, 14); ctx.fill();
+  ctx.lineWidth = 3.5; ctx.strokeStyle = flash < 0 ? '#ff8c66' : '#7bf1d3'; rr(470, 178, 340, 76, 14); ctx.stroke();
+  const shown = (S.keypadEntry + '····').slice(0, 4).split('').join('  ');
+  txt(S.keypadEntry ? shown : '·  ·  ·  ·', 640, 218, 46, '#aef2d8', 'center', 900);
+  txt('Four red books are numbered. Left to right…', 640, 282, 20, '#cfe8ef', 'center', 700);
+  const keys = ['1', '2', '3', '4', '5', '6', '7', '8', '9', '⌫', '0', 'C'];
+  keys.forEach((k, i) => {
+    const bx = 478 + (i % 3) * 118, by = 312 + Math.floor(i / 3) * 88;
+    ctx.fillStyle = k === 'C' || k === '⌫' ? '#a63d40' : '#e8c476';
+    rr(bx, by, 100, 72, 14); ctx.fill();
+    ctx.strokeStyle = '#8a6428'; ctx.lineWidth = 3; rr(bx, by, 100, 72, 14); ctx.stroke();
+    txt(k, bx + 50, by + 38, 36, k === 'C' || k === '⌫' ? '#ffffff' : '#22303a', 'center', 900);
+  });
+  txt('Type digits on your keyboard too — Esc to step back', 640, 742, 18, '#cfe8ef', 'center', 700);
+  closeBtn(852, 128);
+}
+function drawClueView(now) {
+  dimRoom(now);
+  panel(190, 90, 900, 620, '#173d4a', '#e8c476');
+  txt('CLUES IN PLAIN SIGHT', 640, 142, 36, '#ffe9b8', 'center', 900);
+  // painting, enlarged
+  drawPainting(250, 190, 340, 220);
+  txt('MOON → STAR → SUN', 420, 452, 27, '#ffd166', 'center', 900);
+  txt('the painting, left to right', 420, 486, 18, '#cfe8ef', 'center', 700);
+  // books, enlarged
+  ctx.fillStyle = '#4a2f18'; rr(656, 182, 356, 236, 10); ctx.fill();
+  ctx.fillStyle = '#2c1a0b'; ctx.fillRect(666, 192, 336, 216);
+  drawBooks(672, 202, 324, 196, true);
+  txt('1 · 8 · 4 · 7', 834, 452, 32, '#ffd166', 'center', 900);
+  txt('the four red books, left to right', 834, 486, 18, '#cfe8ef', 'center', 700);
+  panel(420, 540, 440, 96, 'rgba(8,32,38,.9)', '#7bf1d3');
+  txt('“What I painted, I locked.', 640, 572, 23, '#ffffff', 'center', 700);
+  txt('What I shelved, I coded.” — the cartographer', 640, 606, 20, '#cfe8ef', 'center', 700);
+  txt('Esc or click ✕ to step back', 640, 682, 18, '#cfe8ef', 'center', 700);
+  closeBtn(1052, 128);
+}
+function drawNoteView(now) {
+  dimRoom(now);
+  ctx.save(); ctx.translate(640, 400); ctx.rotate(-.02);
+  ctx.fillStyle = '#f3e5c3'; rr(-330, -230, 660, 460, 10); ctx.fill();
+  ctx.strokeStyle = '#8a6428'; ctx.lineWidth = 4; rr(-330, -230, 660, 460, 10); ctx.stroke();
+  txt('★  THE CARTOGRAPHER’S NOTE  ★', 0, -176, 30, '#5b3a10', 'center', 900);
+  const lines = [
+    'If you are reading this, the tide has',
+    'taken my boat and the vault has taken you.',
+    '',
+    'Three locks, no tricks, no hidden levers:',
+    'what I painted, I locked;',
+    'what I shelved, I coded;',
+    'and iron answers iron.',
+    '',
+    '— M. Vane, cartographer of lost coasts',
+  ];
+  lines.forEach((l, i) => txt(l, 0, -116 + i * 40, 25, '#3d2a10', 'center', 700));
+  ctx.restore();
+  closeBtn(1000, 150);
+}
+function drawHelp(now) {
+  dimRoom(now);
+  panel(290, 110, 700, 580, '#173d4a', '#e8c476');
+  txt('HOW TO PLAY', 640, 168, 38, '#ffe9b8', 'center', 900);
+  const lines = [
+    'You are locked in the cartographer’s vault.',
+    'Open all 3 locks and walk out through the great door.',
+    '',
+    '🖱  Click anything that glows — painting, books,',
+    '      desk, safe, keypad, drawer, door.',
+    '⌨  Tab / arrow keys move the focus ring, Enter uses it.',
+    '      Digits type on the keypad · 1-2-3 turn dials.',
+    '💡  H = hint (tiered) · P = pause · M = mute sound',
+    '      R = restart · Esc = step back / close',
+    '',
+    'Every code is hidden in plain sight in this room.',
+    'Faster escape + fewer hints = higher score.',
+  ];
+  lines.forEach((l, i) => txt(l, 640, 228 + i * 36, 22, '#ffffff', 'center', 700));
+  panel(520, 616, 240, 52, '#2e7d6b', '#aef2d8');
+  txt('START ESCAPING', 640, 643, 23, '#ffffff', 'center', 900);
+  closeBtn(952, 148);
+}
+function drawWin(now) {
+  // room already drawn with the door open; celebrate
+  ctx.fillStyle = 'rgba(60,30,5,.28)'; ctx.fillRect(0, 0, W, H);
+  const pop = easeBack(clamp(S.doorOpen * 1.4 - .35, 0, 1));
+  ctx.save(); ctx.translate(640, 300); ctx.scale(Math.max(.01, pop), Math.max(.01, pop));
+  ctx.shadowColor = 'rgba(0,0,0,.65)'; ctx.shadowBlur = 16; ctx.shadowOffsetY = 5;
+  txt('🎉 YOU WIN! 🎉', 0, -58, 84, '#ffd166', 'center', 900);
+  txt('THE VAULT IS OPEN — YOU ESCAPED!', 0, 12, 34, '#ffffff', 'center', 900);
+  ctx.restore();
+  const mm = Math.floor(S.elapsed / 60), ss = String(Math.floor(S.elapsed % 60)).padStart(2, '0');
+  panel(390, 420, 500, 150, 'rgba(8,32,38,.95)', '#ffd166');
+  txt(`TIME ${mm}:${ss}    SCORE ${score()}`, 640, 466, 31, '#ffe9b8', 'center', 900);
+  txt(`Hints used: ${S.hintsUsed}   ·   Best time: ${Math.floor(S.best / 60)}:${String(S.best % 60).padStart(2, '0')}`,
+    640, 512, 21, '#cfe8ef', 'center', 700);
+  panel(490, 596, 300, 62, '#2e7d6b', '#aef2d8');
+  txt('↻  PLAY AGAIN', 640, 628, 27, '#ffffff', 'center', 900);
+  txt('or press R to restart', 640, 692, 18, '#ffffff', 'center', 700);
+}
+function drawPause(now) {
+  ctx.fillStyle = 'rgba(4,18,24,.78)'; ctx.fillRect(0, 0, W, H);
+  txt('⏸ PAUSED', 640, 350, 64, '#ffe9b8', 'center', 900);
+  txt('Press P or click PAUSE to keep escaping', 640, 420, 24, '#ffffff', 'center', 700);
+}
+
+/* ---------------- main loop ---------------- */
+let lastT = performance.now();
+function frame(now) {
+  requestAnimationFrame(frame);
+  let dt = Math.min(.05, (now - lastT) / 1000); lastT = now;
+  if (S.hitStop > 0) { S.hitStop -= dt; dt *= .12; }        // hit-stop freeze
+  if (!S.paused && !S.won) S.elapsed += dt;
+  updateJuice(dt);
+  if (S.dialFlash) S.dialFlash = Math.sign(S.dialFlash) * Math.max(0, Math.abs(S.dialFlash) - dt * 1.4);
+  if (S.keypadFlash) S.keypadFlash = Math.sign(S.keypadFlash) * Math.max(0, Math.abs(S.keypadFlash) - dt * 1.4);
+
+  ctx.save();
+  if (S.shake > .2) ctx.translate((rnd() - .5) * S.shake, (rnd() - .5) * S.shake); // screen shake
+  if (S.view === 'dial') drawDialView(now);
+  else if (S.view === 'keypad') drawKeypadView(now);
+  else if (S.view === 'clue') drawClueView(now);
+  else if (S.view === 'note') drawNoteView(now);
+  else if (S.view === 'help') drawHelp(now);
+  else drawRoom(now);
+  ctx.restore();
+
+  // particles + floaters above everything
+  for (const p of S.particles) {
+    ctx.globalAlpha = clamp(p.life, 0, 1); ctx.fillStyle = p.color;
+    ctx.beginPath(); ctx.arc(p.x, p.y, p.r * clamp(p.life, .2, 1), 0, 7); ctx.fill();
+  }
+  ctx.globalAlpha = 1;
+  for (const f of S.floaters) {
+    ctx.save(); ctx.globalAlpha = clamp(1.6 - f.t, 0, 1);
+    ctx.shadowColor = 'rgba(0,0,0,.7)'; ctx.shadowBlur = 6;
+    const s = 26 * (1 + .35 * easeBack(clamp(f.t * 3, 0, 1)));
+    txt(f.text, f.x, f.y, s, f.color, 'center', 900);
+    ctx.restore();
+  }
+  drawHUD(now);
+  if (S.won && S.doorOpen > .55) drawWin(now);
+  if (S.paused) drawPause(now);
+}
+
+/* ---------------- input: mouse + touch + keyboard ---------------- */
+function toGame(e) {
+  const r = cv.getBoundingClientRect();
+  return { x: (e.clientX - r.left) / r.width * W, y: (e.clientY - r.top) / r.height * H };
+}
+const inRect = (p, x, y, w, h) => p.x >= x && p.x <= x + w && p.y >= y && p.y <= y + h;
+const near = (p, x, y, r) => Math.hypot(p.x - x, p.y - y) <= r;
+
+cv.addEventListener('pointermove', e => {
+  const p = toGame(e);
+  S.hover = S.view === 'room' ? spotAt(p.x, p.y) : null;
+  cv.style.cursor = S.hover ? 'pointer' : 'default';
+});
+cv.addEventListener('pointerdown', e => { audio(); handleTap(toGame(e)); });
+function handleTap(p) {
+  if (S.paused) { S.paused = false; return; }
+  if (S.won) { if (inRect(p, 490, 596, 300, 62)) restart(); return; }
+  if (S.view === 'dial') {
+    if (near(p, 952, 158, 34)) { S.view = 'room'; sfx.click(); return; }
+    for (let i = 0; i < 3; i++) {
+      const cx = 450 + i * 190;
+      if (near(p, cx, 390, 92)) { S.dial[i] = (S.dial[i] + 1) % 4; sfx.dial(); burst(cx, 390, 8, ['#ffd166'], 120); return; }
+    }
+    if (inRect(p, 490, 580, 300, 58)) { tryDial(); return; }
+    return;
+  }
+  if (S.view === 'keypad') {
+    if (near(p, 852, 128, 34)) { S.view = 'room'; sfx.click(); return; }
+    const keys = ['1', '2', '3', '4', '5', '6', '7', '8', '9', '⌫', '0', 'C'];
+    for (let i = 0; i < 12; i++) {
+      const bx = 478 + (i % 3) * 118, by = 312 + Math.floor(i / 3) * 88;
+      if (inRect(p, bx, by, 100, 72)) {
+        const k = keys[i];
+        if (k === 'C') { S.keypadEntry = ''; sfx.click(); }
+        else if (k === '⌫') { S.keypadEntry = S.keypadEntry.slice(0, -1); sfx.click(); }
+        else pressKey(k);
+        return;
+      }
+    }
+    return;
+  }
+  if (S.view === 'clue') { if (near(p, 1052, 128, 34)) { S.view = 'room'; sfx.click(); } return; }
+  if (S.view === 'note') { if (near(p, 1000, 150, 34)) { S.view = 'room'; sfx.click(); } return; }
+  if (S.view === 'help') {
+    if (near(p, 952, 148, 34) || inRect(p, 520, 616, 240, 52)) { S.view = 'room'; sfx.click(); }
+    return;
+  }
+  const spot = spotAt(p.x, p.y);
+  if (spot) { S.focus = SPOTS.indexOf(spot); act(spot.id); }
+  else { sfx.click(); burst(p.x, p.y, 6, ['#cfe8ef'], 90); }
+}
+window.addEventListener('keydown', e => {
+  const k = e.key;
+  if (k === 'Tab') { e.preventDefault(); S.focus = (S.focus + (e.shiftKey ? SPOTS.length - 1 : 1)) % SPOTS.length; return; }
+  if (['ArrowRight', 'ArrowDown'].includes(k)) { S.focus = (S.focus + 1) % SPOTS.length; e.preventDefault(); return; }
+  if (['ArrowLeft', 'ArrowUp'].includes(k)) { S.focus = (S.focus + SPOTS.length - 1) % SPOTS.length; e.preventDefault(); return; }
+  if (k === 'Escape') { if (S.view !== 'room') { S.view = 'room'; sfx.click(); } return; }
+  if (k === 'm' || k === 'M') { toggleMute(); return; }
+  if (k === 'p' || k === 'P') { S.paused = !S.paused; return; }
+  if (k === 'r' || k === 'R') { restart(); return; }
+  if (k === 'h' || k === 'H') { hint(); return; }
+  if (k === '?') { S.view = 'help'; return; }
+  if (S.paused) return;
+  if (S.view === 'keypad') {
+    if (/^[0-9]$/.test(k)) pressKey(k);
+    else if (k === 'Backspace') S.keypadEntry = S.keypadEntry.slice(0, -1);
+    return;
+  }
+  if (S.view === 'dial') {
+    if (['1', '2', '3'].includes(k)) { const i = +k - 1; S.dial[i] = (S.dial[i] + 1) % 4; sfx.dial(); }
+    else if (k === 'Enter' || k === ' ') { e.preventDefault(); tryDial(); }
+    return;
+  }
+  if (S.view === 'room' && (k === 'Enter' || k === ' ')) {
+    e.preventDefault(); audio();
+    if (S.won) restart(); else act(SPOTS[S.focus].id);
+  }
+});
+function toggleMute() {
+  muted = !muted;
+  document.getElementById('btnMute').textContent = muted ? '🔇 MUTED' : '🔊 SOUND';
+  if (!muted) sfx.click();
+}
+document.getElementById('btnHint').addEventListener('click', () => { audio(); hint(); });
+document.getElementById('btnHelp').addEventListener('click', () => { audio(); S.view = 'help'; sfx.click(); });
+document.getElementById('btnMute').addEventListener('click', toggleMute);
+document.getElementById('btnPause').addEventListener('click', () => { S.paused = !S.paused; });
+
+/* ---------------- screenshot states + selftest hooks ---------------- */
+const shot = (location.hash.match(/shot=(\w+)/) || [])[1];
+if (shot === 'keypad') {
+  S.inv = ['note', 'cell']; S.safeOpen = true; S.keypadOn = true;
+  S.keypadEntry = '18'; S.view = 'keypad'; S.elapsed = 96;
+} else if (shot === 'clue') {
+  S.inv = ['note', 'cell']; S.safeOpen = true; S.view = 'clue'; S.elapsed = 64;
+} else if (shot === 'win') {
+  S.inv = ['note', 'cell', 'key']; S.safeOpen = true; S.keypadDone = true;
+  S.won = true; S.doorOpen = 1; S.elapsed = 148; S.best = 148;
+  burst(865, 380, 90, ['#ffd166', '#ff8c66', '#7bf1d3', '#ffffff'], 380);
+} else if (shot === 'cover') {
+  S.elapsed = 7; S.focus = -1;
+}
+window.__vault = { get state() { return S; }, act, pressKey, tryDial, restart, SPOTS };
+if (!shot) say('Locked in! Click what glows — painting, books, desk, safe… (H = hint)', 5);
+requestAnimationFrame(frame);
+</script>
+</body>
+</html>
