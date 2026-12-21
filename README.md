@@ -30,7 +30,8 @@ hidden in plain sight in the room itself. No hidden levers, no guesswork.
   costing score — the puzzle is always fair and can never softlock.
 - **Close-up views** for the dial safe, the keypad, and both clues enlarged.
 - **Keyboard + mouse**: click glowing hotspots, or Tab/arrows + Enter;
-  type digits on the keypad, 1-2-3 turn dials, Esc steps back,
+  type digits on the keypad, 1-2-3 turn dials (Shift turns back),
+  Esc steps back,
   P pause, M mute, R restart.
 - **Juice**: particle bursts, screen shake, hit-stop, tweened door swing,
   floating pickups, animated HUD, and synthesized WebAudio SFX (no files).
